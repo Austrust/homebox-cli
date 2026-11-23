@@ -1,0 +1,6 @@
+# Machine-local deployment notes: instance URL, collections, credential path.
+references/local-context.md
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
