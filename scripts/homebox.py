@@ -22,13 +22,14 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 ASSET_RE = re.compile(r"^(#)?\d{3}-\d{3}$")
@@ -113,11 +114,7 @@ def load_config(args):
 
 
 def mask_secret(value):
-    if not value:
-        return "(unset)"
-    if len(value) <= 8:
-        return "*" * len(value)
-    return value[:4] + "..." + value[-2:]
+    return "(set)" if value else "(unset)"
 
 
 # ---------------------------------------------------------------------------
@@ -171,10 +168,12 @@ class Client:
                 try:
                     return json.loads(payload.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
-                    raise CliError("unexpected non-JSON response from %s %s: %s"
-                                   % (method, path, payload[:300].decode("utf-8", "replace")))
+                    raise CliError("unexpected non-JSON response from %s %s" % (method, path))
         except urllib.error.HTTPError as exc:
+            # Never forward a key endpoint error body or a reflected credential.
             payload = exc.read()
+            if path.startswith("/users/self/api-keys") or (self.api_key and self.api_key.encode() in payload):
+                payload = b""
             message = None
             details = None
             try:
@@ -233,6 +232,8 @@ class Client:
         if not matches:
             names = ", ".join(g.get("name", "?") for g in groups) or "(none visible)"
             raise CliError("collection '%s' not found; available: %s" % (self._tenant_input, names))
+        if len(matches) > 1:
+            raise CliError("multiple collections have that name; pass --tenant UUID", EXIT_AMBIGUOUS)
         self._tenant_id = matches[0]["id"]
         return self._tenant_id
 
@@ -261,6 +262,23 @@ def die(message, code=EXIT_ERROR):
 
 def print_json(data):
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def preview_write(method, path, payload, before=None, **info):
+    """Keep the request shape, but omit private inventory and free-text values."""
+    visible = {"name", "entityTypeId", "parentId", "locationId", "tagIds", "quantity",
+               "archived", "syncChildEntityLocations", "color", "modelNumber", "manufacturer"}
+
+    def safe(key, value):
+        return value if key in visible or value is None else "[redacted]"
+
+    if before is not None:
+        changed = sorted(key for key in before.keys() | payload.keys() if before.get(key) != payload.get(key))
+        info["changed"] = changed
+        info["changes"] = {key: {"before": safe(key, before.get(key)), "after": safe(key, payload.get(key))}
+                           for key in changed}
+    print_json({"method": method, "path": path,
+                "payload": {key: safe(key, value) for key, value in payload.items()}, **info})
 
 
 def truncate(text, width):
@@ -307,7 +325,10 @@ def entity_type_name(entity):
 
 
 def fetch_entity(client, entity_id):
-    return client.get("/entities/" + entity_id)
+    entity = client.get("/entities/" + entity_id)
+    if not isinstance(entity, dict) or str(entity.get("id")).casefold() != entity_id.casefold():
+        raise CliError("missing or mismatched entity detail; retry with a verified UUID")
+    return entity
 
 
 def fetch_entity_path(client, entity_id):
@@ -330,13 +351,15 @@ def search_entities(client, ref, kind=None, include_archived=False):
         if include_archived:
             params["includeArchived"] = "true"
         data = client.get("/entities", params=params) or {}
+        if data.get("total", 0) > len(data.get("items", [])):
+            raise CliError("incomplete search results; pass a UUID", EXIT_AMBIGUOUS)
         for entity in data.get("items", []):
             results.append((wanted, entity))
     return results
 
 
 def resolve_entity(client, ref, kind=None):
-    """Resolve a UUID, asset ID (#000-001), or unique name to an entity."""
+    """Use search only for identification. Always return GET /entities/{id}."""
     ref = (ref or "").strip()
     if not ref:
         raise CliError("empty entity reference")
@@ -347,24 +370,25 @@ def resolve_entity(client, ref, kind=None):
         asset = ref.lstrip("#")
         data = client.get("/entities", params={"q": "#" + asset, "pageSize": 10}) or {}
         items = data.get("items", [])
-        if len(items) == 1:
-            return items[0]
-        if len(items) > 1:
+        if len(items) > 1 or data.get("total", 0) > len(items):
             raise AmbiguousError(ref, [("item", e) for e in items])
+        if items:
+            detail = fetch_entity(client, items[0]["id"])
+            if detail.get("assetId") == asset:
+                return detail
         raise CliError("no entity with asset ID %s" % asset, EXIT_NOT_FOUND)
 
     results = search_entities(client, ref, kind=kind)
+    if not results:
+        results = search_entities(client, ref, kind=kind, include_archived=True)
+    if not results:
+        raise CliError("no item or location matches '%s'" % ref, EXIT_NOT_FOUND)
     exact = [(k, e) for k, e in results if (e.get("name") or "").casefold() == ref.casefold()]
     if len(exact) == 1:
-        return exact[0][1]
-    if not results:
-        archived = search_entities(client, ref, kind=kind, include_archived=True)
-        archived_exact = [(k, e) for k, e in archived if (e.get("name") or "").casefold() == ref.casefold()]
-        if len(archived_exact) == 1:
-            return archived_exact[0][1]
-        if archived:
-            raise AmbiguousError(ref, archived_exact or archived)
-        raise CliError("no item or location matches '%s'" % ref, EXIT_NOT_FOUND)
+        detail = fetch_entity(client, exact[0][1]["id"])
+        if (detail.get("name") or "").casefold() != ref.casefold():
+            raise CliError("entity name changed during lookup; retry with a verified UUID")
+        return detail
     raise AmbiguousError(ref, exact or results)
 
 
@@ -423,37 +447,24 @@ def resolve_entity_type(client, name, want_location):
 
 def entity_to_update_payload(entity):
     """Build a full EntityUpdate payload from an EntityOut response."""
-    payload = {
-        "name": entity.get("name", ""),
-        "description": entity.get("description", ""),
-        "quantity": entity.get("quantity", 0),
-        "modelNumber": entity.get("modelNumber", ""),
-        "manufacturer": entity.get("manufacturer", ""),
-        "serialNumber": entity.get("serialNumber", ""),
-        "warrantyDetails": entity.get("warrantyDetails", ""),
-        "warrantyExpires": entity.get("warrantyExpires", ""),
-        "purchaseDate": entity.get("purchaseDate", ""),
-        "purchaseFrom": entity.get("purchaseFrom", ""),
-        "purchasePrice": entity.get("purchasePrice", 0),
-        "soldDate": entity.get("soldDate", ""),
-        "soldTo": entity.get("soldTo", ""),
-        "soldPrice": entity.get("soldPrice", 0),
-        "soldNotes": entity.get("soldNotes", ""),
-        "notes": entity.get("notes", ""),
-        "insured": bool(entity.get("insured")),
-        "archived": bool(entity.get("archived")),
-        "lifetimeWarranty": bool(entity.get("lifetimeWarranty")),
-        "syncChildEntityLocations": bool(entity.get("syncChildEntityLocations")),
-        "tagIds": [tag.get("id") for tag in (entity.get("tags") or [])],
-        "fields": entity.get("fields") or [],
-        "assetId": entity.get("assetId") or "",
-    }
-    if entity.get("entityType"):
-        payload["entityTypeId"] = entity["entityType"]["id"]
-    if entity.get("parent"):
-        payload["parentId"] = entity["parent"]["id"]
-    if entity.get("locationId"):
-        payload["locationId"] = entity["locationId"]
+    if not entity.get("name") or not {"fields", "notes", "serialNumber", "tags"}.issubset(entity):
+        raise CliError("incomplete entity detail; refusing full replacement")
+    for key in ("tags", "fields"):
+        values = entity[key]
+        if values is not None and (not isinstance(values, list) or any(
+                not isinstance(value, dict) or (key == "tags" and not value.get("id")) for value in values)):
+            raise CliError("invalid %s in entity detail; refusing full replacement" % key)
+    writable = ("name", "description", "quantity", "modelNumber", "manufacturer", "serialNumber",
+                "warrantyDetails", "warrantyExpires", "purchaseDate", "purchaseFrom", "purchasePrice",
+                "soldDate", "soldTo", "soldPrice", "soldNotes", "notes", "insured", "archived",
+                "lifetimeWarranty", "syncChildEntityLocations", "assetId")
+    payload = {key: entity[key] for key in writable if key in entity}
+    payload["tagIds"] = [tag["id"] for tag in entity["tags"] or []]
+    payload["fields"] = [dict(field) for field in entity["fields"] or []]
+    for relation in ("entityType", "parent", "location"):
+        value = entity.get(relation + "Id") or (entity.get(relation) or {}).get("id")
+        if value:
+            payload[relation + "Id"] = value
     return payload
 
 
@@ -623,18 +634,34 @@ def cmd_config(client_cfg, args, cfg):
     if args.config_command == "init":
         if not args.url:
             raise CliError("config init requires --url")
-        if not args.api_key:
-            raise CliError("config init requires --api-key (create one in HomeBox Profile -> API Keys)")
+        key = args.api_key or os.environ.get("HOMEBOX_API_KEY")
+        if not key:
+            raise CliError("set HOMEBOX_API_KEY after creating a key in HomeBox Profile -> API Keys")
         path = config_path()
         if path.exists() and not args.force:
             raise CliError("%s already exists; re-run with --force to overwrite" % path)
-        payload = {"url": args.url.rstrip("/"), "api_key": args.api_key}
+        payload = {"url": args.url.rstrip("/"), "api_key": key}
         if args.tenant:
             payload["tenant"] = args.tenant
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(str(path.parent), 0o700)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(str(path), 0o600)
+        if args.dry_run:
+            print_json({"action": "replace" if path.exists() else "create", "mode": "0600"})
+            return
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Create privately from the first byte. Never follow an existing target symlink.
+            temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+            try:
+                with temp:
+                    json.dump(payload, temp, ensure_ascii=False, indent=2)
+                    temp.write("\n")
+                if args.force:
+                    os.replace(temp.name, path)
+                else:
+                    os.link(temp.name, path)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+        except OSError as exc:
+            raise CliError("cannot write config %s: %s" % (path, exc))
         print("wrote %s (mode 600)" % path)
         return
 
@@ -768,6 +795,28 @@ def cmd_show(client, args):
     print_entity(entity, path=path, json_out=args.json)
 
 
+def create_entity(client, args, payload):
+    fields = parse_field_args(args.field)
+    if args.dry_run:
+        extra = {}
+        if fields:
+            extra["follow_up"] = [{"method": "GET", "path": "/entities/{id}"},
+                                  {"method": "PUT", "path": "/entities/{id}", "merge_fields": len(fields)}]
+        preview_write("POST", "/entities", payload, **extra)
+        return None
+    created = client.post("/entities", payload)
+    if fields:
+        entity_id = created["id"]
+        try:
+            full = entity_to_update_payload(fetch_entity(client, entity_id))
+            for name, value in fields:
+                set_field(full["fields"], name, value)
+            created = client.put("/entities/" + entity_id, full)
+        except CliError as exc:
+            raise CliError("created %s; verify custom fields before retrying: %s" % (entity_id, exc), exc.code)
+    return created
+
+
 def cmd_item_add(client, args):
     entity_type = resolve_entity_type(client, args.type, want_location=False)
     payload = {
@@ -785,18 +834,9 @@ def cmd_item_add(client, args):
     tag_ids = resolve_tags(client, args.tag) if args.tag else []
     if tag_ids:
         payload["tagIds"] = tag_ids
-    fields = parse_field_args(args.field)
+    created = create_entity(client, args, payload)
     if args.dry_run:
-        print_json({"method": "POST", "path": "/entities", "payload": payload})
-        if fields:
-            print_json({"method": "PUT", "path": "/entities/{id}", "fields": fields})
         return
-    created = client.post("/entities", payload)
-    if fields:
-        full = entity_to_update_payload(created)
-        for name, value in fields:
-            set_field(full["fields"], name, value)
-        created = client.put("/entities/" + created["id"], full)
     if args.json:
         print_json(created)
         return
@@ -823,18 +863,9 @@ def cmd_location_add(client, args):
     tag_ids = resolve_tags(client, args.tag) if args.tag else []
     if tag_ids:
         payload["tagIds"] = tag_ids
-    fields = parse_field_args(args.field)
+    created = create_entity(client, args, payload)
     if args.dry_run:
-        print_json({"method": "POST", "path": "/entities", "payload": payload})
-        if fields:
-            print_json({"method": "PUT", "path": "/entities/{id}", "fields": fields})
         return
-    created = client.post("/entities", payload)
-    if fields:
-        full = entity_to_update_payload(created)
-        for name, value in fields:
-            set_field(full["fields"], name, value)
-        created = client.put("/entities/" + created["id"], full)
     if args.json:
         print_json(created)
         return
@@ -842,6 +873,19 @@ def cmd_location_add(client, args):
     print("  name: %s" % created.get("name"))
     if parent:
         print("  parent: %s (%s)" % (parent.get("name"), parent.get("id")))
+
+
+def set_parent(payload, entity, target):
+    if is_location(entity) and not is_location(target):
+        raise CliError("a location can only be moved under another location")
+    if entity["id"] == target["id"]:
+        raise CliError("cannot move an entity under itself")
+    payload["parentId"] = target["id"]
+    payload.pop("locationId", None)
+    if not is_location(target):
+        location_id = target.get("locationId") or (target.get("location") or {}).get("id")
+        if location_id:
+            payload["locationId"] = location_id
 
 
 def cmd_update(client, args):
@@ -913,31 +957,20 @@ def cmd_update(client, args):
         changed.append("archived")
     if args.parent is not None and args.location is not None:
         raise CliError("use either --parent or --location, not both")
-    if args.parent is not None:
-        payload.pop("locationId", None)
-        if args.parent == "":
+    if args.parent is not None or args.location is not None:
+        ref = args.parent if args.parent is not None else args.location
+        if ref == "":
             payload.pop("parentId", None)
+            payload.pop("locationId", None)
         else:
-            target = resolve_entity(client, args.parent)
-            payload["parentId"] = target["id"]
-            if not is_location(entity) and not is_location(target):
-                parent_location = target.get("location") or {}
-                if parent_location.get("id"):
-                    payload["locationId"] = parent_location["id"]
-        changed.append("parent")
-    if args.location is not None:
-        payload.pop("locationId", None)
-        if args.location == "":
-            payload.pop("parentId", None)
-        else:
-            target = resolve_location(client, args.location)
-            payload["parentId"] = target["id"]
-        changed.append("location")
+            target = resolve_location(client, ref) if args.location is not None else resolve_entity(client, ref)
+            set_parent(payload, entity, target)
+        changed.append("parent" if args.parent is not None else "location")
 
     if not changed:
         raise CliError("nothing to update: pass at least one option (see 'homebox update -h')")
     if args.dry_run:
-        print_json({"method": "PUT", "path": "/entities/" + entity["id"], "payload": payload, "changed": changed})
+        preview_write("PUT", "/entities/" + entity["id"], payload, before=entity_to_update_payload(entity))
         return
     updated = client.put("/entities/" + entity["id"], payload)
     if args.json:
@@ -949,22 +982,13 @@ def cmd_update(client, args):
 def cmd_move(client, args):
     entity = resolve_entity(client, args.ref)
     target = resolve_entity(client, args.to)
-    if is_location(entity) and not is_location(target):
-        raise CliError("a location can only be moved under another location")
-    if entity["id"] == target["id"]:
-        raise CliError("cannot move an entity under itself")
-    path = fetch_entity_path(client, entity["id"])
     payload = entity_to_update_payload(entity)
-    payload["parentId"] = target["id"]
-    payload.pop("locationId", None)
-    if not is_location(entity) and not is_location(target):
-        # item parented to another item: keep the target's nearest location explicit
-        target_location = target.get("location") or {}
-        if target_location.get("id"):
-            payload["locationId"] = target_location["id"]
+    set_parent(payload, entity, target)
     if args.dry_run:
-        print_json({"method": "PUT", "path": "/entities/" + entity["id"], "parentId": target["id"], "target": target.get("name")})
+        preview_write("PUT", "/entities/" + entity["id"], payload, before=entity_to_update_payload(entity),
+                      target=target.get("name"))
         return
+    path = fetch_entity_path(client, entity["id"])
     updated = client.put("/entities/" + entity["id"], payload)
     new_path = fetch_entity_path(client, updated["id"])
     if args.json:
@@ -977,19 +1001,47 @@ def cmd_move(client, args):
 
 def cmd_delete(client, args):
     entity = resolve_entity(client, args.ref)
-    if not args.yes:
+    if not args.dry_run and not args.yes:
         raise CliError(
             "refusing to delete %s (%s) without --yes; pass --yes to confirm" % (entity.get("name"), entity.get("id")),
             EXIT_USAGE,
         )
+    # Children of container items and archived children can be absent from the detail.
+    has_children = bool(entity.get("children"))
+    for is_loc in ("false", "true"):
+        if has_children:
+            break
+        page = client.get("/entities", params={"parentIds": [entity["id"]], "includeArchived": "true",
+                                               "isLocation": is_loc, "page": 1, "pageSize": 1})
+        if not isinstance(page, dict) or "items" not in page:
+            raise CliError("cannot check for children; refusing deletion")
+        has_children = bool(page["items"] or page.get("total"))
     if args.dry_run:
-        print_json({"method": "DELETE", "path": "/entities/" + entity["id"], "name": entity.get("name")})
+        print_json({"method": "DELETE", "path": "/entities/" + entity["id"], "name": entity.get("name"),
+                    "has_children": has_children, "requires_cascade": has_children})
         return
+    if has_children and not args.cascade:
+        raise CliError("deletion includes descendants; review the tree before using --yes --cascade", EXIT_USAGE)
     client.delete("/entities/" + entity["id"])
     if args.json:
         print_json({"deleted": entity["id"], "name": entity.get("name")})
         return
     print("deleted %s (%s)" % (entity.get("name"), entity.get("id")))
+
+
+def delete_by_id(client, args, path, label):
+    if not UUID_RE.fullmatch(args.id):
+        raise CliError("pass the %s UUID from the list" % label, EXIT_USAGE)
+    if args.dry_run:
+        print_json({"method": "DELETE", "path": path + args.id})
+        return
+    if not args.yes:
+        raise CliError("refusing to delete %s without --yes" % label, EXIT_USAGE)
+    client.delete(path + args.id)
+    if args.json:
+        print_json({"deleted": args.id})
+    else:
+        print("deleted %s %s" % (label, args.id))
 
 
 def cmd_tags(client, args):
@@ -1005,12 +1057,12 @@ def cmd_tags(client, args):
         )
         print("\n%d tag(s)" % len(tags))
         return
-    if args.tag_command == "add":
+    if args.tag_command in ("add", "create"):
         payload = {"name": args.name, "description": args.description or "", "color": args.color or "", "icon": ""}
         if args.parent:
             payload["parentId"] = resolve_entity_tag(client, args.parent)["id"]
         if args.dry_run:
-            print_json({"method": "POST", "path": "/tags", "payload": payload})
+            preview_write("POST", "/tags", payload)
             return
         tag = client.post("/tags", payload)
         if args.json:
@@ -1018,12 +1070,8 @@ def cmd_tags(client, args):
             return
         print("created tag %s (%s)" % (tag.get("name"), tag.get("id")))
         return
-    if args.tag_command == "delete":
-        if not args.yes:
-            raise CliError("refusing to delete tag %s without --yes" % args.id, EXIT_USAGE)
-        client.delete("/tags/" + args.id)
-        print("deleted tag %s" % args.id)
-        return
+    if args.tag_command in ("delete", "rm"):
+        return delete_by_id(client, args, "/tags/", "tag")
     raise CliError("unknown tag command")
 
 
@@ -1053,10 +1101,11 @@ def cmd_attach(client, args):
     if args.type:
         fields["type"] = args.type
     fields["primary"] = "true" if args.primary else "false"
-    body, content_type = build_multipart("file", name, path.read_bytes(), mime, fields)
     if args.dry_run:
-        print_json({"method": "POST", "path": "/entities/%s/attachments" % entity["id"], "file": str(path), "name": name, "type": args.type or "auto", "primary": bool(args.primary)})
+        print_json({"method": "POST", "path": "/entities/%s/attachments" % entity["id"],
+                    "size": size, "type": args.type or "auto", "primary": bool(args.primary)})
         return
+    body, content_type = build_multipart("file", name, path.read_bytes(), mime, fields)
     result = client.request("POST", "/entities/%s/attachments" % entity["id"], files=(body, content_type))
     attachments = result.get("attachments") or []
     if args.json:
@@ -1108,7 +1157,7 @@ def cmd_maintenance(client, args):
             "cost": str(args.cost) if args.cost is not None else "0",
         }
         if args.dry_run:
-            print_json({"method": "POST", "path": "/entities/%s/maintenance" % entity["id"], "payload": payload})
+            preview_write("POST", "/entities/%s/maintenance" % entity["id"], payload)
             return
         entry = client.post("/entities/%s/maintenance" % entity["id"], payload)
         if args.json:
@@ -1150,7 +1199,8 @@ def cmd_keys(client, args):
     if args.keys_command in (None, "list"):
         keys = client.get("/users/self/api-keys") or []
         if args.json:
-            print_json(keys)
+            metadata = ("id", "name", "createdAt", "expiresAt", "lastUsedAt")
+            print_json([{field: key[field] for field in metadata if field in key} for key in keys])
             return
         print_table(
             ["ID", "NAME", "CREATED", "EXPIRES", "LAST USED"],
@@ -1158,26 +1208,8 @@ def cmd_keys(client, args):
             widths=[36, 20, 12, 12, 12],
         )
         return
-    if args.keys_command == "create":
-        payload = {"name": args.name}
-        if args.expires:
-            payload["expiresAt"] = validate_date(args.expires, "--expires") + "T00:00:00Z"
-        if args.dry_run:
-            print_json({"method": "POST", "path": "/users/self/api-keys", "payload": payload})
-            return
-        created = client.post("/users/self/api-keys", payload)
-        if args.json:
-            print_json(created)
-            return
-        print("created API key %s (%s)" % (created.get("name"), created.get("id")))
-        print("token (shown once, store it securely): %s" % created.get("token"))
-        return
     if args.keys_command == "delete":
-        if not args.yes:
-            raise CliError("refusing to delete API key %s without --yes" % args.id, EXIT_USAGE)
-        client.delete("/users/self/api-keys/" + args.id)
-        print("deleted API key %s" % args.id)
-        return
+        return delete_by_id(client, args, "/users/self/api-keys/", "API key")
     raise CliError("unknown keys command")
 
 
@@ -1203,7 +1235,7 @@ def cmd_qrcode(client, args):
 def add_common(parser):
     parser.add_argument("--json", action="store_true", help="print raw JSON instead of a table")
     parser.add_argument("--url", help="HomeBox base URL (overrides config/env)")
-    parser.add_argument("--api-key", help="HomeBox API key (overrides config/env)")
+    parser.add_argument("--api-key", help="API key override; prefer HOMEBOX_API_KEY to avoid exposing arguments")
     parser.add_argument("--tenant", help="collection name or UUID (overrides config/env)")
     parser.add_argument("--timeout", type=int, help="HTTP timeout in seconds")
 
@@ -1232,6 +1264,7 @@ def build_parser():
     show.add_argument("--test", action="store_true", help="also test authentication")
     init = csub.add_parser("init", help="write config file")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
+    init.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=lambda client, args: cmd_config(None, args, args.cfg))
 
     p = add("whoami", "show the authenticated user")
@@ -1332,10 +1365,11 @@ def build_parser():
     p = add("delete", aliases=["rm"], help="delete an entity (requires --yes)")
     p.add_argument("ref")
     p.add_argument("--yes", "-y", action="store_true", help="confirm deletion")
+    p.add_argument("--cascade", action="store_true", help="also authorize deletion of descendants")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_delete)
 
-    p = add("tag", aliases=["tags"], help="list or create tags")
+    p = add("tag", aliases=["tags"], help="list, create or delete tags")
     tsub = p.add_subparsers(dest="tag_command")
     tsub.add_parser("list", help="list tags")
     addt = tsub.add_parser("add", aliases=["create"], help="create a tag")
@@ -1347,6 +1381,7 @@ def build_parser():
     delt = tsub.add_parser("delete", aliases=["rm"], help="delete a tag")
     delt.add_argument("id", help="tag UUID")
     delt.add_argument("--yes", "-y", action="store_true")
+    delt.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_tags)
 
     p = add("attach", "upload a photo or attachment to an entity")
@@ -1380,16 +1415,17 @@ def build_parser():
     p = add("stats", help="collection statistics")
     p.set_defaults(func=cmd_stats)
 
-    p = add("keys", help="manage API keys of the current user")
+    p = add("keys", help="list or revoke API keys; create in HomeBox Profile -> API Keys")
     ksub = p.add_subparsers(dest="keys_command")
     ksub.add_parser("list")
-    kcreate = ksub.add_parser("create")
+    kcreate = ksub.add_parser("create", help="disabled; use HomeBox Profile -> API Keys")
     kcreate.add_argument("name")
     kcreate.add_argument("--expires", metavar="YYYY-MM-DD", help="expiry date (default: server default, 30 days)")
     kcreate.add_argument("--dry-run", action="store_true")
     kdelete = ksub.add_parser("delete")
     kdelete.add_argument("id")
     kdelete.add_argument("--yes", "-y", action="store_true")
+    kdelete.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_keys)
 
     p = add("qrcode", "write a QR code image for an entity or arbitrary data")
@@ -1447,6 +1483,8 @@ def main(argv=None):
         return EXIT_USAGE
 
     try:
+        if args.command == "keys" and args.keys_command == "create":
+            raise CliError("create API keys in the HomeBox UI under Profile -> API Keys", EXIT_USAGE)
         cfg = load_config(args)
         args.cfg = cfg
         if args.command == "config":
@@ -1457,7 +1495,7 @@ def main(argv=None):
                 raise CliError("usage: homebox config show|init")
         client = Client(cfg, as_json=args.json)
         if args.command not in ("status", "config") and not client.api_key:
-            raise CliError("no API key configured; run 'homebox config init --url ... --api-key ...' or set HOMEBOX_API_KEY")
+            raise CliError("no API key configured; set HOMEBOX_API_KEY or initialize a private config")
         args.client = client
         args.func(client, args)
         return EXIT_OK

@@ -5,13 +5,10 @@ and `/swagger/`.
 
 ## Authentication and tenancy
 
-- Static API keys: create under Profile -> API Keys, or
-  `POST /users/self/api-keys` with `{"name": "...", "expiresAt": "<RFC3339>"}`.
-  The response contains the raw token once. Without an explicit `expiresAt` the
-  server applies a 30-day TTL; there is no "never expires" switch, but any
-  explicit future `expiresAt` (e.g. `2099-01-01T00:00:00Z`) is accepted, so a
-  long-lived key is possible. There is no endpoint to change an existing key's
-  expiry — rotate by creating a new key and deleting the old one.
+- Users create static API keys in **Profile → API Keys**. The creation response
+  exposes the raw token once, so CLI creation is disabled. Without an explicit
+  `expiresAt` the server applies a 30-day TTL. Rotate by creating a new key,
+  verifying access and revoking the old key. `keys list` returns metadata only.
 - Every request sends `Authorization: Bearer <raw-api-key>`.
   A session token from `POST /users/login` is returned *with* the literal
   `Bearer ` prefix inside the `token` field, so a session token must be sent as
@@ -73,14 +70,21 @@ then PUT. `name` is required. Fields: `name`, `description`, `quantity`,
 `purchaseDate`, `purchaseFrom`, `purchasePrice`, `warrantyExpires`,
 `warrantyDetails`, `soldDate`, `soldTo`, `soldPrice`, `soldNotes`, `insured`,
 `archived`, `lifetimeWarranty`, `syncChildEntityLocations`, `tagIds`, `fields`,
-`parentId`, `locationId`, `entityTypeId`. The CLI merges for you.
+`parentId`, `locationId`, `entityTypeId`. The CLI uses search to identify a UUID,
+then fetches the detail and checks the reference before merging. It refuses a
+replacement if the detail lacks `name`, `serialNumber`, `notes`, `tags` or
+`fields`. Creating with `--field` also fetches details before the follow-up PUT.
+Preview diffs compare the two request payloads. A removed `locationId` appears
+as `null` in the diff when the server will infer it from the new parent.
 
 `PATCH /entities/{id}` exists for quantity/parent/tags/type only.
 
 Other entity routes: `GET /entities/{id}/path` (root -> entity), `GET
 /entities/tree?withItems=`, `GET /assets/{assetId}`, `POST
 /entities/{id}/duplicate`, `DELETE /entities/{id}` (204, cascades children),
-`GET /entities/export` (CSV), `POST /entities/import` (multipart CSV).
+`GET /entities/export` (CSV), `POST /entities/import` (multipart CSV). The CLI
+checks for children, including archived items and locations, before deletion.
+Deleting a nonempty entity requires both `--yes` and `--cascade`.
 
 ## Tags
 

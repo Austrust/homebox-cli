@@ -18,11 +18,22 @@ it into `~/.agents/skills/homebox-cli` (or `~/.codex/skills/`).
 
 ## Local setup
 
+Run the bundled script from this skill's directory. A separate `homebox` on
+`PATH` can shadow the optional link created by `scripts/install-cli.sh`.
+
 ```bash
-scripts/install-cli.sh
-homebox status
+python3 scripts/homebox.py --version    # homebox-cli 1.1.0
+python3 scripts/homebox.py status
+python3 scripts/homebox.py whoami
 ```
 
 The CLI reads `$HOMEBOX_CONFIG` or `~/.config/homebox/config.json` with `url`,
-`api_key`, and `tenant`. Never commit that config or a filled-in
-`references/local-context.md`; both stay out of this repository.
+`api_key`, and `tenant`. Create the key yourself in HomeBox **Profile → API Keys**.
+With `HOMEBOX_API_KEY` supplied privately, run `python3 scripts/homebox.py config init --url <instance-url> --tenant <collection-uuid>`.
+Use a private directory. On POSIX the CLI writes a mode `600` file and leaves
+existing directory permissions unchanged. Keep credentials out of arguments,
+logs, `references/local-context.md` and Git.
+
+Preview inventory writes with `--dry-run`. See [SKILL.md](SKILL.md) for the
+redaction rules, deletion safeguards and examples. Run the offline write checks
+with `python3 -B scripts/test_homebox.py -v`.
